@@ -11,7 +11,8 @@ use actix_web::Resource;
 /// 对应 Go `Route` 结构中的元数据字段；handler 本体不放在这里，
 /// 而是封装在类型化的 `attach` 挂载函数中。
 pub struct RouteEntry {
-    /// HTTP 方法：GET/POST/PUT/DELETE/HEAD/PATCH/OPTIONS（对应 Route.method）
+    /// HTTP 方法：GET/POST/PUT/DELETE/HEAD/PATCH/OPTIONS（对应 Route.method）。
+    /// 代理路由（hirust-gateway 的 `#[ProxyMapping]`）为 `ANY`：资源不限定方法，见 `registry::PROXY_METHOD`
     pub method: &'static str,
     /// 相对路径（对应 Route.relativePath；`:id` 已在宏内改写为 `{id}`）
     pub path: &'static str,
@@ -101,9 +102,11 @@ impl RouteInfo {
 
     /// 单行文本（打印路由表用）
     pub fn to_row(&self) -> String {
-        // ws 行方法列显示 GET(WS)（恰 7 字符，与 HTTP 方法列宽一致）
+        // ws 行方法列显示 GET(WS)（恰 7 字符，与 HTTP 方法列宽一致）；代理路由显示 ANY(Proxy)
         let method = if self.is_ws {
             format!("{}(WS)", self.method)
+        } else if self.method == crate::registry::PROXY_METHOD {
+            format!("{}(Proxy)", self.method)
         } else {
             self.method.clone()
         };

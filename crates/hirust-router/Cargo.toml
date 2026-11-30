@@ -1,7 +1,8 @@
 [package]
 name = "hirust-router"
 description = "Declarative route registration for actix-web: annotate async handlers with mapping macros; middleware chains, groups, auth, route table and lookup included"
-version.workspace = true
+# 运行时单独升到 0.1.1：`ANY` 代理路由、尾部通配的 `search`。hirust-router-macro 不变，仍是 0.1.0。
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

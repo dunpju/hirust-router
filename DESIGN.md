@@ -211,13 +211,13 @@ pub async fn my_middleware(req: HttpRequest) -> Result<HttpRequest, actix_web::E
 ```
 inventory::iter::<RouteEntry>                    // ① 收集全部路由元数据
   → Registry::collect()                          // ② tag 唯一性检查（重复 panic，对应 flag 语义）
-  → method 白名单校验（对应 onlySupportMethods panic）
+  → method 白名单校验（对应 onlySupportMethods panic；代理路由的 `ANY` 放行，见下）
   → path 归一化（`:id` → `{id}`）、拼接 global_prefix + global_api_prefix
   → (method, absolute_path) 冲突检测（trie.insert，重复 panic "already exist"）
   → ③ 按 absolute_path 分组合并：同 path 的各方法挂到同一个 web::Resource
       res = web::resource(full_path)
-      for entry in group { res = (entry.attach)(res); }   // 各自的 method + 中间件链
-  → cfg.service(res)
+      for entry in group { res = (entry.attach)(res); }   // 各自的 method + 中间件链；组内 ANY 排最后
+  → cfg.service(res)                                     // 普通路径按字典序；只含 ANY 的路径排在全部普通路由之后
   → ④ 分组解析冻结（freeze_resolved：分组链中间件/鉴权快照，请求期免锁读取）
   → ⑤ 路由表缓存（供 route_table()/print_route_table() 输出，对应 Go ForEach 打印）
 ```
@@ -231,6 +231,22 @@ inventory::iter::<RouteEntry>                    // ① 收集全部路由元数
 `RouteEntry.order = line!()` + 模块名做稳定排序键，路由表输出按
 `(模块, 行号)` 排序，保证可复现（对应 `Sort` 的保序职责）。
 
+#### 代理路由（`method: "ANY"`，0.1.1 起）
+
+配套的 hirust-gateway 用 `#[ProxyMapping]` 提交方法为 `ANY` 的条目（常量 `hirust_router::PROXY_METHOD`）：
+资源不限定方法，由挂在上面的处理函数自己区分。`ANY` 不是 HTTP 方法，不受 method 白名单约束。三条规则：
+
+1. **注册顺序。** actix 选第一个路径匹配的资源，不比较具体程度；方法不符时由那个资源回 405，不往后落。
+   所以只含 `ANY` 路由的路径排在**全部**普通路径之后注册，彼此之间按具体程度降序——逐段比较，
+   字面量段比参数段具体，参数段比尾部通配 `{tail:.*}` 具体。否则 `/user/{tail:.*}` 会吞掉
+   以 `~`、非 ASCII 字符开头（字节大于 `{`）的本地路由。
+2. **同一条路径上既有普通路由又有 `ANY` 路由**：挂到同一个 `web::Resource` 上，普通方法在前、`ANY` 兜底——
+   本地路由声明的方法归本地，其余方法归代理。分成两个资源的话，先注册的那个会把别的方法的请求以 405 接走。
+3. **路由表**里 `ANY` 行的方法列显示 `ANY(Proxy)`。
+
+hirust-router 本身不知道「代理」是什么：条目的 `attach` 由 hirust-gateway 的宏生成，用 `web::route()`（不限定方法）
+挂上处理函数。自己提交 `ANY` 条目时照此办理。
+
 ### 4.3 Trie：注册期冲突检测 + 运行期查找（hirust_router::trie）
 
 完整迁移 Go 版 Trie 的双重职责，泛型 `Trie<T>`（节点负载 `T`，
@@ -242,7 +258,11 @@ registry 中承载路由表索引，对应 Go `Node.Route` 指向的 `*Route`）
    （与 Go 版 ParamMap 行为一致）；
 2. **运行期路由查找** `search(method, url)`（对应 Go `Trie.Search`）：
    按注册模式匹配具体 URL，字面量段精确匹配、**字面量优先于参数段**、
-   参数段 `{id}`/`:id` 匹配任意单个段并提取实际值。
+   参数段 `{id}`/`:id` 匹配任意单个段并提取实际值；尾部通配 `{tail:.*}`
+   （或 Go 风格的 `:tail.*`）匹配余下全部段，排在参数段之后兜底（0.1.1 起）。
+   方法为 `ANY` 的代理路由也看得见，规则与请求分发一致：先查 `method` 自己的树；
+   没找到、而别的方法的普通路由匹配了这个路径（且这条路径上没有挂 `ANY` 路由）时返回 `None`——
+   那种请求会被那个资源以 405 接住；否则回退到 `ANY` 的树。
 
 对外查找 API（registry 层，对应 Go `Routes.Search/Route/Exist`）：
 

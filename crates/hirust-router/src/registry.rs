@@ -4,6 +4,7 @@
 //! `configure_with` 的流程（详见 DESIGN.md §4.2）：
 //! 收集（inventory）→ tag 唯一性 → method 白名单 → 分组校验与鉴权继承 →
 //! 前缀拼接 → Trie 冲突检测 → 按 path 合并挂载到 `web::Resource` → `cfg.service`。
+//! 方法为 `ANY` 的代理路由排在全部普通路由之后注册，见 [`PROXY_METHOD`]。
 //!
 //! 注意：`HttpServer::new(|| App::new().configure(...))` 的工厂闭包会**每个
 //! worker 线程执行一次**，因此"计划构建 + 校验"只做一次（OnceLock 幂等），
@@ -17,11 +18,17 @@ use actix_web::Resource;
 
 use crate::group;
 use crate::route::{RouteEntry, RouteInfo};
-use crate::trie::Trie;
+use crate::trie::{specificity, Trie};
 
 /// 支持的 HTTP 方法白名单（对应 Go onlySupportMethods）。
 pub const ONLY_SUPPORT_METHODS: &[&str] =
     &["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"];
+
+/// 代理路由的方法标记（hirust-gateway 的 `#[ProxyMapping]` 提交的条目用它）。
+///
+/// 它不是 HTTP 方法，不在 [`ONLY_SUPPORT_METHODS`] 里：资源不限定方法，由挂在上面的处理函数自己区分。
+/// 这样的路由排在全部普通路由之后注册（见 [`configure_with`]），`search` 在别的方法都找不到时回退到它。
+pub const PROXY_METHOD: &str = "ANY";
 
 /// 全局路由配置 —— 对应 Go 的 GlobalGroupPrefix / GlobalApiGroupPrefix /
 /// GlobalGroupIsAuth / 默认 Serve。
@@ -86,9 +93,10 @@ fn build_plan(config: &RouterConfig) -> Vec<PlannedRoute> {
     let mut plan = Vec::new();
 
     for entry in entries {
-        // method 白名单（对应 Go CollectRoute 的 onlySupportMethods panic）
+        // method 白名单（对应 Go CollectRoute 的 onlySupportMethods panic）。
+        // 代理路由用 ANY，不受白名单约束：资源不限定方法，由挂在上面的处理函数自己区分。
         let method = entry.method.to_uppercase();
-        if !ONLY_SUPPORT_METHODS.contains(&method.as_str()) {
+        if method != PROXY_METHOD && !ONLY_SUPPORT_METHODS.contains(&method.as_str()) {
             panic!(
                 "hirust-router: route {} {} error, only support: {}",
                 config.service,
@@ -200,8 +208,36 @@ pub fn configure_with(cfg: &mut ServiceConfig, config: &RouterConfig) {
         trie
     });
 
-    // 按 full_path 分组合并：同路径的各方法挂到同一个 web::Resource，
-    // 规避 actix "同 path 多 resource" 冲突；各方法自带独立的中间件链。
+    // 注册顺序决定谁先命中：actix 选第一个路径匹配的资源，不比较具体程度。
+    // 1. 有普通路由的路径按 full_path 的字典序注册，同路径的各方法挂到同一个 web::Resource，
+    //    规避 actix "同 path 多 resource" 冲突；各方法自带独立的中间件链。
+    // 2. 只含 ANY 路由的路径排在全部普通路由之后，彼此按具体程度降序（更具体的在前）：
+    //    代理样式的前缀路由（/user/{tail:.*}）才不会吞掉以 `~`、非 ASCII 字符开头的本地路由。
+    // 同一条路径上既有普通路由又有 ANY 路由时挂到同一个资源上，普通方法在前、ANY 兜底：
+    // actix 按路径认领请求，分成两个资源的话先注册的那个会把别的方法以 405 接走。
+    let by_path = group_by_path(plan);
+    let mut proxy_only: Vec<(&str, Vec<&PlannedRoute>)> = Vec::new();
+    let mut with_normal: Vec<(&str, Vec<&PlannedRoute>)> = Vec::new();
+    for (path, routes) in by_path {
+        if routes.iter().any(|route| route.method != PROXY_METHOD) {
+            with_normal.push((path, routes));
+        } else {
+            proxy_only.push((path, routes));
+        }
+    }
+    // 稳定排序：具体程度相同的保持路径字典序（BTreeMap 给出的顺序）。
+    proxy_only.sort_by_key(|(path, _)| specificity(path));
+    for (path, routes) in with_normal.into_iter().chain(proxy_only) {
+        let mut resource: Resource = web::resource(path);
+        for route in routes {
+            resource = (route.attach)(resource);
+        }
+        cfg.service(resource);
+    }
+}
+
+/// 按 full_path 分组；组内普通方法在前（保持计划顺序），ANY 路由排在最后兜底。
+fn group_by_path(plan: &[PlannedRoute]) -> BTreeMap<&str, Vec<&PlannedRoute>> {
     let mut by_path: BTreeMap<&str, Vec<&PlannedRoute>> = BTreeMap::new();
     for route in plan {
         by_path
@@ -209,13 +245,10 @@ pub fn configure_with(cfg: &mut ServiceConfig, config: &RouterConfig) {
             .or_default()
             .push(route);
     }
-    for (path, routes) in by_path {
-        let mut resource: Resource = web::resource(path);
-        for route in routes {
-            resource = (route.attach)(resource);
-        }
-        cfg.service(resource);
+    for routes in by_path.values_mut() {
+        routes.sort_by_key(|route| route.method == PROXY_METHOD);
     }
+    by_path
 }
 
 /// 具名服务注册（对应 Go AddServe，如 "https"）；单 App 下作为独立路由集标签。
@@ -237,6 +270,9 @@ pub struct SearchResult {
 /// 外部路由查找（对应 Go `Routes.Search` / `Routes.Route`）：
 /// 按注册模式匹配具体 URL，参数段 `{id}` / `:id` 提取实际值。
 /// 需在 `configure` 之后调用（configure 时构建查找索引）；未命中返回 None。
+///
+/// 方法为 `ANY` 的代理路由也看得见：`method` 自己的树里找不到时回退到它，规则与请求分发一致
+/// （见 `Trie::search`）。尾部通配 `{tail:.*}` 匹配余下全部路径段，`params` 里是 `("tail", "a/b")`。
 ///
 /// ```ignore
 /// if let Some(hit) = hirust_router::search("PUT", "/api/v1/user/42") {

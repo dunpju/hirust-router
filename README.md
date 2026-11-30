@@ -76,7 +76,8 @@ if let Some(hit) = hirust_router::search("PUT", "/api/v1/user/42") {
 hirust_router::exist("GET", "/api/v1/user/42");  // false
 ```
 
-匹配规则：字面量段精确匹配且优先于参数段；`{id}` / `:id` 匹配任意单个 URL 段。
+匹配规则：字面量段精确匹配且优先于参数段；`{id}` / `:id` 匹配任意单个 URL 段；
+`{tail:.*}` 匹配余下全部段（尾部通配，排在参数段之后）。
 
 ## WebSocket 路由（is_ws）
 
@@ -86,6 +87,18 @@ hirust-router 自身的 Mapping 宏恒为 `false`；配套的
 `#[WsMapping]` 向同一 inventory 提交 `is_ws: true` 的条目（`attach` 挂载
 actix-ws 握手），从而复用同一套路由表、冲突检测与前缀拼接——路由表中
 WS 行的方法列显示为 `GET(WS)`。
+
+## 代理路由（method = "ANY"，0.1.1 起）
+
+配套的 [hirust-gateway](../hirust-gateway) 用 `#[ProxyMapping]` 向同一 inventory 提交
+`method: "ANY"` 的条目：资源不限定方法，由挂在上面的处理函数区分。hirust-router 为此做的事：
+
+- `ANY` 不受方法白名单约束（常量 `hirust_router::PROXY_METHOD`），路由表里方法列显示 `ANY(Proxy)`；
+- `ANY` 路由排在全部普通路由**之后**注册，彼此按具体程度降序——本地路由（包括以非 ASCII 字符开头的路径）
+  优先命中；同一条路径上既有本地路由又有 `ANY` 路由时挂同一个资源，本地声明的方法归本地，其余归 `ANY`；
+- `search` / `exist` 看得见 `ANY` 路由，规则与请求分发一致。
+
+自己提交 `ANY` 条目时，`attach` 用 `web::route()`（不限定方法）挂处理函数。
 
 ## Workspace 结构
 
